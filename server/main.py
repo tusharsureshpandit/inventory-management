@@ -1,8 +1,9 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
 from pydantic import BaseModel
-from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
+from datetime import datetime, timedelta
+from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders, restock_orders
 
 app = FastAPI(title="Factory Inventory Management System")
 
@@ -13,6 +14,9 @@ QUARTER_MAP = {
     'Q3-2025': ['2025-07', '2025-08', '2025-09'],
     'Q4-2025': ['2025-10', '2025-11', '2025-12']
 }
+
+# Average lead time observed across orders.json's order_date -> expected_delivery deltas (7-14 days)
+RESTOCK_LEAD_TIME_DAYS = 10
 
 def filter_by_month(items: list, month: Optional[str]) -> list:
     """Filter items by month/quarter based on order_date field"""
@@ -119,6 +123,110 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockRecommendationItem(BaseModel):
+    sku: str
+    name: str
+    category: str
+    warehouse: str
+    quantity_on_hand: int
+    reorder_point: int
+    forecasted_demand: int
+    shortfall_units: int
+    urgency_score: float
+    unit_cost: float
+    ideal_quantity: int
+    quantity: int
+    line_total: float
+    fully_funded: bool
+
+class RestockRecommendationResponse(BaseModel):
+    budget: float
+    total_cost: float
+    remaining_budget: float
+    items: List[RestockRecommendationItem]
+
+class CreateRestockOrderRequest(BaseModel):
+    budget: float
+
+class RestockOrder(BaseModel):
+    id: str
+    order_number: str
+    items: List[dict]
+    status: str
+    order_date: str
+    expected_delivery_date: str
+    total_value: float
+    budget: float
+
+def compute_restock_recommendations(budget: float) -> RestockRecommendationResponse:
+    """Join demand forecasts with inventory to recommend understocked items that fit the budget."""
+    inventory_by_sku = {item["sku"]: item for item in inventory_items}
+
+    eligible = []
+    for forecast in demand_forecasts:
+        item = inventory_by_sku.get(forecast["item_sku"])
+        if not item:
+            continue
+        if item["quantity_on_hand"] >= item["reorder_point"]:
+            continue
+
+        shortfall_units = item["reorder_point"] - item["quantity_on_hand"]
+        forecasted_demand = forecast["forecasted_demand"]
+        urgency_score = shortfall_units / max(forecasted_demand, 1)
+        ideal_quantity = (item["reorder_point"] + forecasted_demand) - item["quantity_on_hand"]
+
+        eligible.append({
+            "sku": item["sku"],
+            "name": item["name"],
+            "category": item["category"],
+            "warehouse": item["warehouse"],
+            "quantity_on_hand": item["quantity_on_hand"],
+            "reorder_point": item["reorder_point"],
+            "forecasted_demand": forecasted_demand,
+            "shortfall_units": shortfall_units,
+            "urgency_score": urgency_score,
+            "unit_cost": item["unit_cost"],
+            "ideal_quantity": ideal_quantity,
+        })
+
+    eligible.sort(key=lambda x: (-x["urgency_score"], -x["shortfall_units"], x["sku"]))
+
+    remaining_budget = budget
+    total_cost = 0.0
+    result_items = []
+    for entry in eligible:
+        affordable_qty = min(entry["ideal_quantity"], int(remaining_budget // entry["unit_cost"]))
+        if affordable_qty < 1:
+            continue
+
+        line_total = round(affordable_qty * entry["unit_cost"], 2)
+        remaining_budget -= line_total
+        total_cost += line_total
+
+        result_items.append(RestockRecommendationItem(
+            sku=entry["sku"],
+            name=entry["name"],
+            category=entry["category"],
+            warehouse=entry["warehouse"],
+            quantity_on_hand=entry["quantity_on_hand"],
+            reorder_point=entry["reorder_point"],
+            forecasted_demand=entry["forecasted_demand"],
+            shortfall_units=entry["shortfall_units"],
+            urgency_score=entry["urgency_score"],
+            unit_cost=entry["unit_cost"],
+            ideal_quantity=entry["ideal_quantity"],
+            quantity=affordable_qty,
+            line_total=line_total,
+            fully_funded=(affordable_qty == entry["ideal_quantity"]),
+        ))
+
+    return RestockRecommendationResponse(
+        budget=budget,
+        total_cost=round(total_cost, 2),
+        remaining_budget=round(remaining_budget, 2),
+        items=result_items,
+    )
 
 # API endpoints
 @app.get("/")
@@ -303,6 +411,36 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+@app.get("/api/restock-recommendations", response_model=RestockRecommendationResponse)
+def get_restock_recommendations(budget: float = Query(..., gt=0)):
+    """Get recommended restock items for a given budget, prioritized by urgency"""
+    return compute_restock_recommendations(budget)
+
+@app.post("/api/restock-orders", response_model=RestockOrder, status_code=201)
+def create_restock_order(request: CreateRestockOrderRequest):
+    """Create a bundled restock order from the current budget-constrained recommendations"""
+    rec = compute_restock_recommendations(request.budget)
+    if not rec.items:
+        raise HTTPException(status_code=400, detail="No eligible items to restock within this budget")
+    now = datetime.now()
+    order = {
+        "id": str(len(restock_orders) + 1),
+        "order_number": f"RSO-{now.year}-{str(len(restock_orders) + 1).zfill(4)}",
+        "items": [item.model_dump() for item in rec.items],
+        "status": "Processing",
+        "order_date": now.isoformat(),
+        "expected_delivery_date": (now + timedelta(days=RESTOCK_LEAD_TIME_DAYS)).isoformat(),
+        "total_value": rec.total_cost,
+        "budget": request.budget,
+    }
+    restock_orders.append(order)
+    return order
+
+@app.get("/api/restock-orders", response_model=List[RestockOrder])
+def get_restock_orders():
+    """Get all submitted restock orders, most recent first"""
+    return list(reversed(restock_orders))
 
 if __name__ == "__main__":
     import uvicorn
